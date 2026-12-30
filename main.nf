@@ -1,15 +1,14 @@
 nextflow.enable.dsl=2
 
-include { FASTQC as FASTQC_RAW; FASTQC as FASTQC_TRIM; FASTP; MULTIQC               } from './modules/qc'
-include { STAR_INDEX; STAR; BWA_INDEX; BWA_MEM                                      } from './modules/alignment'
-include { STRINGTIE_RUN; STRINGTIE_MERGE; CDS_UTR_ANNOTATION                        } from './modules/transcriptome'
-include { FEATURECOUNTS; RUN_DESEQ2; PLOT_EXPRESSION; DEGS_DELS_HYBRID              } from './modules/expression'
-include { PREPARE_RMATS; RMATS; PLOT_SPLICING; RMATS2SASHIMIPLOT                    } from './modules/splicing'
-include { EXTRACT_IDS; GFFREAD; CPC2; TRANSDECODER; SPLICING_CONSEQUENCE            } from './modules/annotation'
-include { CIRI2                                                                     } from './modules/circrna'
-include { DEDUP_SNV_BAM; FREEBAYES; GENOTYPE_VARIANTS; SNPEFF; VCF_TO_MATRIX; SNV_POSTPROCESSING } from './modules/variants'
-include { APA_PREPARE_3UTR; BAM_TO_BEDGRAPH; DAPARS2; APA_POSTPROCESSING } from './modules/apa'
-
+include { FASTQC as FASTQC_RAW; FASTQC as FASTQC_TRIM; FASTP; MULTIQC                              } from './modules/qc'
+include { STAR_INDEX; STAR; BWA_INDEX; BWA_MEM                                                     } from './modules/alignment'
+include { STRINGTIE_RUN; STRINGTIE_MERGE; CDS_UTR_ANNOTATION                                       } from './modules/transcriptome'
+include { FEATURECOUNTS; RUN_DESEQ2; PLOT_EXPRESSION; DEGS_DELS_HYBRID                             } from './modules/expression'
+include { PREPARE_RMATS; RMATS; PLOT_SPLICING; RMATS2SASHIMIPLOT                                   } from './modules/splicing'
+include { EXTRACT_IDS; GFFREAD; CPC2; TRANSDECODER; SPLICING_CONSEQUENCE                           } from './modules/annotation'
+include { CIRI2                                                                                    } from './modules/circrna'
+include { DEDUP_SNV_BAM; FREEBAYES; GENOTYPE_VARIANTS; SNPEFF; VCF_TO_MATRIX; SNV_POSTPROCESSING   } from './modules/variants'
+include { APA_PREPARE_3UTR; BAM_TO_BEDGRAPH; DAPARS2; APA_POSTPROCESSING                           } from './modules/apa'
 
 workflow {
     if (!params.sample_table) error "Missing required parameter: --sample_table."
@@ -46,10 +45,10 @@ workflow {
 
     // 2. Alignment
     STAR_INDEX(fasta_ch, gtf_ch)
-    STAR(fastq_trim_ch, STAR_INDEX.out.index.first())
+    STAR(fastq_trim_ch, STAR_INDEX.out.index)
 
     BWA_INDEX(fasta_ch)
-    BWA_MEM(fastq_trim_ch, fasta_ch, BWA_INDEX.out.index.first())
+    BWA_MEM(fastq_trim_ch, fasta_ch, BWA_INDEX.out.index)
 
     // 3. Transcriptome Assembly & CDS/UTR Annotation
     stringtie_ready_ch = STAR.out.bam
@@ -63,7 +62,7 @@ workflow {
         params.strand
     )
 
-    merged_gtf_ch = STRINGTIE_MERGE.out.merged_gtf.first()
+    merged_gtf_ch = STRINGTIE_MERGE.out.merged_gtf
 
     CDS_UTR_ANNOTATION(merged_gtf_ch, fasta_ch)
 
@@ -114,10 +113,10 @@ workflow {
         }
 
     RMATS2SASHIMIPLOT(
-        PREPARE_RMATS.out.b1.first(),
-        PREPARE_RMATS.out.b2.first(),
-        PREPARE_RMATS.out.g1_name.first(),
-        PREPARE_RMATS.out.g2_name.first(),
+        PREPARE_RMATS.out.b1,
+        PREPARE_RMATS.out.b2,
+        PREPARE_RMATS.out.g1_name,
+        PREPARE_RMATS.out.g2_name,
         all_bams_ch,
         PREPARE_RMATS.out.csi.collect(),
         sashimi_ch
@@ -185,6 +184,7 @@ workflow {
         params.snv_max_rpbz,
         params.snv_splice_flank
     )
+
     // 9. Alternative Polyadenylation (APA)
     if (params.run_apa) {
         APA_PREPARE_3UTR(CDS_UTR_ANNOTATION.out.gff3, merged_gtf_ch)
@@ -207,6 +207,3 @@ workflow {
         )
     }
 }
-
-
-
