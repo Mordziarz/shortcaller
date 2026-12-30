@@ -9,7 +9,7 @@ process FASTQC {
 
     script:
     """
-    fastqc -o . -t ${task.cpus} ${reads[0]} ${reads[1]}
+    fastqc --outdir . -t ${task.cpus} ${reads[0]} ${reads[1]}
     """
 }
 
