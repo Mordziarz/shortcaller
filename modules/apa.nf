@@ -47,11 +47,14 @@ process BAM_TO_BEDGRAPH {
 
     script:
     """
-    bedtools genomecov -bg -split -ibam "${bam}" > "${sample}.bedgraph"
-    MAPPED=\$(samtools view -@ ${task.cpus} -c -F 260 "${bam}")
+    samtools view -@ ${task.cpus} -b -q 20 -F 2308 "${bam}" \
+        | bedtools genomecov -bg -split -ibam stdin > "${sample}.bedgraph"
+
+    MAPPED=\$(samtools view -@ ${task.cpus} -c -q 20 -F 2308 "${bam}")
     printf "%s\\t%s\\n" "${sample}.bedgraph" "\$MAPPED" > "${sample}.depth.txt"
     """
 }
+
 
 process DAPARS2 {
     tag "DaPars2"
