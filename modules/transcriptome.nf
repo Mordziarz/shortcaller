@@ -1,17 +1,47 @@
+process STRINGTIE_RUN {
+    tag "$sample"
+
+    input:
+    tuple val(sample), val(group), path(bam), path(gtf), val(strand_flag)
+
+    output:
+    tuple val(sample), path("${sample}.gtf"), emit: gtf
+
+    script:
+    """
+    stringtie ${bam} -p ${task.cpus} --${strand_flag} -G ${gtf} -o ${sample}.gtf -l ${sample}
+    """
+}
+
+process STRINGTIE_MERGE {
+    tag "stringtie_merge"
+
+    input:
+    path gtf_files
+    path ref_gtf, stageAs: 'ref_annotation.gtf'
+    val strand_flag
+
+    output:
+    path "stringtie_merged.gtf", emit: merged_gtf
+
+    script:
+    """
+    ls *.gtf | grep -vx 'ref_annotation.gtf' > mergelist.txt
+    stringtie --merge -p ${task.cpus} --${strand_flag} -G ref_annotation.gtf -o stringtie_merged.gtf -l CL mergelist.txt
+    """
+}
+
 process CDS_UTR_ANNOTATION {
-    tag "Running TransDecoder on StringTie merged GTF"
-    publishDir "${params.outdir}/transdecoder_cds_utr_predict", mode: 'copy'
-    container 'mordziarz/pipeline_rnaseq:latest'
+    tag "TransDecoder_genome"
 
     input:
     path gtf
     path fasta
 
     output:
-    path "genome.transdecoder.gff3", emit: gff3
+    path "genome.transdecoder.gff3",        emit: gff3
     path "transcriptome.fa.transdecoder.cds", emit: cds
     path "transcriptome.fa.transdecoder.pep", emit: pep
-    path "*", emit: all
 
     script:
     """

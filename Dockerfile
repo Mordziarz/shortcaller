@@ -10,6 +10,7 @@ RUN apt-get update && apt-get install -y \
     make \
     gcc \
     g++ \
+    git \
     && rm -rf /var/lib/apt/lists/*
 
 RUN wget https://github.com/conda-forge/miniforge/releases/latest/download/Miniforge3-Linux-x86_64.sh -O miniforge.sh && \
@@ -34,6 +35,7 @@ RUN mamba install -y -c conda-forge -c bioconda \
     stringtie \
     rmats2sashimiplot \
     samtools \
+    bedtools \
     subread \
     rmats \
     gffread \
@@ -62,6 +64,7 @@ RUN mamba install -y -c conda-forge -c bioconda \
     r-gridbase \
     bioconductor-deseq2 \
     bioconductor-apeglm \
+    bioconductor-limma \
     && mamba clean -a -y
 
 RUN wget https://github.com/gao-lab/CPC2_standalone/archive/refs/tags/v1.0.1.tar.gz -O CPC2_standalone.tar.gz && \
@@ -76,3 +79,10 @@ RUN wget https://github.com/gao-lab/CPC2_standalone/archive/refs/tags/v1.0.1.tar
     mv /CPC2_standalone-1.0.1 /opt/cpc2 && \
     ln -s /opt/cpc2/bin/CPC2.py /usr/local/bin/CPC2.py && \
     rm /CPC2_standalone.tar.gz
+
+RUN git clone --depth 1 https://github.com/3UTR/DaPars2.git /opt/DaPars2 && \
+    find /opt/DaPars2 -name "*.py" -exec sed -i -E 's/\bnp\.float\b/float/g; s/\bnp\.int\b/int/g' {} + && \
+    chmod +x /opt/DaPars2/src/*.py && \
+    python3 -m py_compile /opt/DaPars2/src/DaPars_Extract_Anno.py /opt/DaPars2/src/DaPars2_Multi_Sample_Multi_Chr.py && \
+    bedtools --version && \
+    Rscript -e "library(limma)"

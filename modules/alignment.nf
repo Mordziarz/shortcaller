@@ -1,8 +1,27 @@
+process STAR_INDEX {
+    tag "$fasta.baseName"
+
+    input:
+    path fasta
+    path gtf
+
+    output:
+    path "star_index_dir", emit: index
+
+    script:
+    """
+    mkdir -p star_index_dir
+    STAR --runMode genomeGenerate \
+        --runThreadN ${task.cpus} \
+        --genomeDir star_index_dir \
+        --genomeFastaFiles ${fasta} \
+        --genomeSAindexNbases ${params.star_sa_index_nbases} \
+        --sjdbGTFfile ${gtf}
+    """
+}
+
 process STAR {
     tag "$sample"
-    publishDir "${params.outdir}/star", mode: 'copy'
-
-    container 'mordziarz/pipeline_rnaseq:latest'
 
     input:
     tuple val(sample), val(group), path(reads)
@@ -16,7 +35,7 @@ process STAR {
 
     script:
     """
-    STAR --runThreadN ${params.threads_star} \
+    STAR --runThreadN ${task.cpus} \
         --genomeDir ${genome_dir} \
         --readFilesIn ${reads[0]} ${reads[1]} \
         --readFilesCommand gunzip -c \
@@ -34,6 +53,40 @@ process STAR {
         --alignSJDBoverhangMin 1 \
         --alignIntronMin 20 \
         --alignIntronMax 1000000 \
-        --alignMatesGapMax 1000000 \
+        --alignMatesGapMax 1000000
+    """
+}
+
+process BWA_INDEX {
+    tag "$fasta.baseName"
+
+    input:
+    path fasta
+
+    output:
+    path "bwa_idx", emit: index
+
+    script:
+    """
+    mkdir -p bwa_idx
+    cp ${fasta} bwa_idx/
+    bwa index bwa_idx/${fasta.name}
+    """
+}
+
+process BWA_MEM {
+    tag "$sample"
+
+    input:
+    tuple val(sample), val(group), path(reads)
+    path fasta
+    path bwa_idx
+
+    output:
+    tuple val(sample), val(group), path("${sample}.sam"), emit: sam
+
+    script:
+    """
+    bwa mem -t ${task.cpus} -T 16 ${bwa_idx}/${fasta.name} ${reads[0]} ${reads[1]} > ${sample}.sam
     """
 }
