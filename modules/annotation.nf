@@ -42,16 +42,31 @@ process GFFREAD {
 
     script:
     """
-    awk '{print "gene_id \\"" \$1 "\\""}' ${target_ids} > patterns.txt
+    awk '{print "gene_id \\"" \$1 "\\""}' "${target_ids}" > patterns.txt
 
-    grep -F -f patterns.txt ${gtf} > filtered_annotation.gtf || true
+    grep -F -f patterns.txt "${gtf}" > filtered_annotation.gtf || true
 
     if [ ! -s filtered_annotation.gtf ]; then
         echo "Warning: No matching entries in GTF. Using the full file."
-        cp ${gtf} filtered_annotation.gtf
+        cp "${gtf}" filtered_annotation.gtf
     fi
 
-    gffread -w target_transcripts.fa -g ${fasta} filtered_annotation.gtf
+    python3 - "${fasta}" filtered_annotation.gtf filtered_annotation.valid.gtf << 'EOF'
+import sys
+fasta_path, gtf_path, out_path = sys.argv[1:4]
+valid = set()
+with open(fasta_path) as f:
+    for line in f:
+        if line.startswith(">"):
+            valid.add(line[1:].strip().split()[0])
+with open(gtf_path) as fin, open(out_path, "w") as fout:
+    for line in fin:
+        if line.startswith("#") or line.split("\\t", 1)[0] in valid:
+            fout.write(line)
+EOF
+    mv filtered_annotation.valid.gtf filtered_annotation.gtf
+
+    gffread -w target_transcripts.fa -g "${fasta}" filtered_annotation.gtf
 
     echo "Number of extracted transcript sequences:"
     grep -c ">" target_transcripts.fa || echo "0"
@@ -69,7 +84,13 @@ process CPC2 {
 
     script:
     """
-    /opt/cpc2/bin/CPC2.py -i ${transcripts_fa} -o cpc2_results
+    if [ -f "/opt/cpc2/bin/CPC2.py" ]; then
+        CPC2_BIN="/opt/cpc2/bin/CPC2.py"
+    else
+        CPC2_BIN="CPC2.py"
+    fi
+
+    \$CPC2_BIN -i "${transcripts_fa}" -o cpc2_results
     """
 }
 
@@ -80,11 +101,19 @@ process TRANSDECODER {
     path transcripts_fa
 
     output:
-    path "target_transcripts.fa.transdecoder_dir*", emit: orfs_dir
+    path "target_transcripts.fa.transdecoder_dir", emit: orfs_dir
 
     script:
     """
-    perl /opt/conda/opt/transdecoder/util/TransDecoder.LongOrfs -t ${transcripts_fa}
+    if command -v TransDecoder.LongOrfs >/dev/null 2>&1; then
+        TD_LONG="TransDecoder.LongOrfs"
+    elif [ -f "/opt/conda/opt/transdecoder/TransDecoder.LongOrfs" ]; then
+        TD_LONG="/opt/conda/opt/transdecoder/TransDecoder.LongOrfs"
+    else
+        TD_LONG="perl /opt/conda/opt/transdecoder/util/TransDecoder.LongOrfs"
+    fi
+
+    \$TD_LONG -t "${transcripts_fa}"
     """
 }
 
@@ -106,12 +135,12 @@ process SPLICING_CONSEQUENCE {
     """
     mkdir -p output_consequences
 
-    Rscript ${projectDir}/bin/splicing_consequences.R \
-        "${gtf_file}" \
-        "${longest_orfs_dir}/longest_orfs.gff3" \
-        "${sig_splicing}" \
-        "${cpc2_file}" \
-        "${all_splicing}" \
+    Rscript ${projectDir}/bin/splicing_consequences.R \\
+        "${gtf_file}" \\
+        "${longest_orfs_dir}/longest_orfs.gff3" \\
+        "${sig_splicing}" \\
+        "${cpc2_file}" \\
+        "${all_splicing}" \\
         "output_consequences"
 
     if [ -d "output_consequences" ]; then

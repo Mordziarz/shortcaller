@@ -47,7 +47,7 @@ process BAM_TO_BEDGRAPH {
 
     script:
     """
-    samtools view -@ ${task.cpus} -b -q 20 -F 2308 "${bam}" \
+    samtools view -@ ${task.cpus} -b -q 20 -F 2308 "${bam}" \\
         | bedtools genomecov -bg -split -ibam stdin > "${sample}.bedgraph"
 
     MAPPED=\$(samtools view -@ ${task.cpus} -c -q 20 -F 2308 "${bam}")
