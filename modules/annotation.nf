@@ -84,13 +84,7 @@ process CPC2 {
 
     script:
     """
-    if [ -f "/opt/cpc2/bin/CPC2.py" ]; then
-        CPC2_BIN="/opt/cpc2/bin/CPC2.py"
-    else
-        CPC2_BIN="CPC2.py"
-    fi
-
-    \$CPC2_BIN -i "${transcripts_fa}" -o cpc2_results
+    /opt/cpc2/bin/CPC2.py -i "${transcripts_fa}" -o cpc2_results
     """
 }
 
@@ -105,15 +99,7 @@ process TRANSDECODER {
 
     script:
     """
-    if command -v TransDecoder.LongOrfs >/dev/null 2>&1; then
-        TD_LONG="TransDecoder.LongOrfs"
-    elif [ -f "/opt/conda/opt/transdecoder/TransDecoder.LongOrfs" ]; then
-        TD_LONG="/opt/conda/opt/transdecoder/TransDecoder.LongOrfs"
-    else
-        TD_LONG="perl /opt/conda/opt/transdecoder/util/TransDecoder.LongOrfs"
-    fi
-
-    \$TD_LONG -t "${transcripts_fa}"
+    perl /opt/conda/opt/transdecoder/util/TransDecoder.LongOrfs -t "${transcripts_fa}"
     """
 }
 
@@ -135,12 +121,12 @@ process SPLICING_CONSEQUENCE {
     """
     mkdir -p output_consequences
 
-    Rscript ${projectDir}/bin/splicing_consequences.R \\
-        "${gtf_file}" \\
-        "${longest_orfs_dir}/longest_orfs.gff3" \\
-        "${sig_splicing}" \\
-        "${cpc2_file}" \\
-        "${all_splicing}" \\
+    Rscript ${projectDir}/bin/splicing_consequences.R \
+        "${gtf_file}" \
+        "${longest_orfs_dir}/longest_orfs.gff3" \
+        "${sig_splicing}" \
+        "${cpc2_file}" \
+        "${all_splicing}" \
         "output_consequences"
 
     if [ -d "output_consequences" ]; then
