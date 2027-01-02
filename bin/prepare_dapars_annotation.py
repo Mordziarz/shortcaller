@@ -1,9 +1,17 @@
 #!/usr/bin/env python3
-"""Convert TransDecoder genome GFF3 + StringTie merged GTF to BED12 and gene_symbol_map for DaPars2."""
+"""Convert TransDecoder genome GFF3 + StringTie merged GTF to BED12 and gene_symbol_map for DaPars2.
+
+Keeps one representative coding transcript per gene (primary ORF, uninterrupted
+single-exon 3' UTR >= 150 bp, longest 3' UTR) to avoid redundant isoform testing
+and intronic 3' UTR artifacts.
+"""
 
 import re
 import sys
 from collections import defaultdict
+
+
+MIN_3UTR_LEN = 150
 
 
 def parse_gtf_tx_to_gene(gtf_path):
@@ -82,21 +90,21 @@ def main():
                     if parent:
                         cds_by_mrna[parent].append((start, end))
 
-    bed_records = []
-    symbol_rows = []
+    best_by_gene = {}
+    n_secondary = 0
+    n_intronic_utr = 0
+    n_short_utr = 0
 
     for mrna_id, (chrom, strand, parent_id) in mrna_meta.items():
+        # Skip secondary TransDecoder ORFs (.p2, .p3, ...)
+        m_orf = re.search(r"\.p(\d+)$", mrna_id)
+        if m_orf and int(m_orf.group(1)) > 1:
+            n_secondary += 1
+            continue
+
         exons = sorted(set(exons_by_mrna.get(mrna_id, [])))
         cds_list = cds_by_mrna.get(mrna_id, [])
         if not exons or not cds_list:
-            continue
-
-        tx_start = exons[0][0]
-        tx_end = exons[-1][1]
-        cds_start = min(s for s, _ in cds_list)
-        cds_end = max(e for _, e in cds_list)
-
-        if not (tx_start <= cds_start < cds_end <= tx_end):
             continue
 
         # Merge any accidentally overlapping exons
@@ -108,6 +116,34 @@ def main():
             else:
                 merged_exons.append((s, e))
 
+        tx_start = merged_exons[0][0]
+        tx_end = merged_exons[-1][1]
+        cds_start = min(s for s, _ in cds_list)
+        cds_end = max(e for _, e in cds_list)
+
+        if not (tx_start <= cds_start < cds_end <= tx_end):
+            continue
+
+        # Require uninterrupted single-exon 3' UTR (stop codon inside terminal exon)
+        first_exon_start, first_exon_end = merged_exons[0]
+        last_exon_start, last_exon_end = merged_exons[-1]
+
+        if strand == "+":
+            if cds_end < last_exon_start:
+                n_intronic_utr += 1
+                continue
+            utr3_len = last_exon_end - cds_end
+        else:
+            if cds_start > first_exon_end:
+                n_intronic_utr += 1
+                continue
+            utr3_len = cds_start - first_exon_start
+
+        if utr3_len < MIN_3UTR_LEN:
+            n_short_utr += 1
+            continue
+
+        cds_len = sum(e - s for s, e in cds_list)
         block_count = len(merged_exons)
         block_sizes = ",".join(str(e - s) for s, e in merged_exons)
         block_starts = ",".join(str(s - tx_start) for s, _ in merged_exons)
@@ -121,24 +157,29 @@ def main():
         clean_mrna_id = mrna_id.replace("|", "_")
         clean_gene_id = gene_id.replace("|", "_")
 
-        bed_records.append(
-            (
-                chrom,
-                tx_start,
-                tx_end,
-                clean_mrna_id,
-                0,
-                strand,
-                cds_start,
-                cds_end,
-                0,
-                block_count,
-                block_sizes,
-                block_starts,
-            )
+        rec = (
+            chrom,
+            tx_start,
+            tx_end,
+            clean_mrna_id,
+            0,
+            strand,
+            cds_start,
+            cds_end,
+            0,
+            block_count,
+            block_sizes,
+            block_starts,
         )
-        symbol_rows.append((clean_mrna_id, clean_gene_id))
 
+        # Keep one representative transcript per gene: longest single-exon 3' UTR, then longest CDS
+        score = (utr3_len, cds_len, clean_mrna_id)
+        prev = best_by_gene.get(clean_gene_id)
+        if prev is None or score > prev[0]:
+            best_by_gene[clean_gene_id] = (score, rec, (clean_mrna_id, clean_gene_id))
+
+    bed_records = [v[1] for v in best_by_gene.values()]
+    symbol_rows = [v[2] for v in best_by_gene.values()]
     bed_records.sort(key=lambda r: (r[0], r[1], r[2]))
 
     with open(out_bed, "w") as f_bed:
@@ -149,7 +190,11 @@ def main():
         for tx_id, g_id in symbol_rows:
             f_map.write(f"{tx_id}\t{g_id}\n")
 
-    print(f"Prepared {len(bed_records)} coding transcript models for DaPars2.")
+    print(
+        f"Prepared {len(bed_records)} representative 1-per-gene coding models for DaPars2 "
+        f"(filtered: {n_secondary} secondary ORFs, {n_intronic_utr} intronic 3' UTRs, "
+        f"{n_short_utr} short 3' UTRs < {MIN_3UTR_LEN} bp)."
+    )
 
 
 if __name__ == "__main__":

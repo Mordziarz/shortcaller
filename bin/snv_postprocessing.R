@@ -77,7 +77,9 @@ dt <- fread(
   matrix_file,
   sep = "\t",
   header = TRUE,
-  colClasses = list(character = c("CHROM", "REF", "ALT", "RPBZ", "ANN"))
+  dec = ".",
+  quote = "",
+  colClasses = "character"
 )
 
 if (nrow(dt) == 0) {
@@ -247,7 +249,7 @@ if ("AD" %in% names(dt_wide_samples)) {
   ad_parts <- tstrsplit(ad_clean, ",", fixed = TRUE, fill = "0")
   dt_wide_samples[, `:=`(
     RO = parse_vcf_num(ad_parts[[1]], 0),
-    AO = parse_vcf_num(ad_parts[[2]], 0)
+    AO = if (length(ad_parts) >= 2L) parse_vcf_num(ad_parts[[2]], 0) else 0
   )]
 } else {
   dt_wide_samples[, `:=`(

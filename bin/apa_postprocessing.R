@@ -25,7 +25,7 @@ suppressPackageStartupMessages({
 options(scipen = 999)
 options(ggrepel.max.overlaps = Inf)
 
-cat("--- STARTING APA POSTPROCESSING (DaPars2 + limma logit-PDUI) ---\n")
+cat("--- STARTING APA POSTPROCESSING (DaPars2 + limma arcsin-sqrt PDUI) ---\n")
 
 samples_df <- read.csv(samples_csv, stringsAsFactors = FALSE)
 if (!all(c("sample", "group") %in% colnames(samples_df))) {
@@ -60,7 +60,7 @@ write_empty_apa_outputs <- function() {
     Mean_PDUI_G1           = numeric(0),
     Mean_PDUI_G2           = numeric(0),
     Delta_PDUI             = numeric(0),
-    logFC_M                = numeric(0),
+    Effect_Arcsin          = numeric(0),
     t_stat                 = numeric(0),
     P_Value                = numeric(0),
     padj                   = numeric(0),
@@ -120,9 +120,10 @@ for (s in available_samples) {
   apa_dt[[s]] <- suppressWarnings(as.numeric(apa_dt[[s]]))
 }
 
-# Require valid PDUI in at least 50% of replicates in both groups (and >= 3 total values for residual df)
-min_n_ref  <- max(min(2L, length(available_ref)),  as.integer(ceiling(length(available_ref) / 2)))
-min_n_test <- max(min(2L, length(available_test)), as.integer(ceiling(length(available_test) / 2)))
+# Require valid PDUI in >=60% of replicates in both groups (e.g. >=3/4, >=2/3, 2/2) and >=3 total
+min_req <- function(n) if (n <= 1L) n else max(2L, as.integer(ceiling(n * 0.6)))
+min_n_ref  <- min_req(length(available_ref))
+min_n_test <- min_req(length(available_test))
 
 pdui_ref_mat  <- as.matrix(apa_dt[, available_ref,  drop = FALSE])
 pdui_test_mat <- as.matrix(apa_dt[, available_test, drop = FALSE])
@@ -143,6 +144,23 @@ if (nrow(apa_dt) == 0) {
   quit(save = "no", status = 0)
 }
 
+# Filter out constant (zero-variance) 3' UTRs before empirical Bayes and BH adjustment
+pdui_all_mat <- as.matrix(apa_dt[, available_samples, drop = FALSE])
+storage.mode(pdui_all_mat) <- "numeric"
+row_sd <- apply(pdui_all_mat, 1, sd, na.rm = TRUE)
+n_const <- sum(is.na(row_sd) | row_sd <= 1e-6)
+apa_dt <- apa_dt[!is.na(row_sd) & row_sd > 1e-6, , drop = FALSE]
+
+if (n_const > 0) {
+  message(sprintf("Filtered %d constant (zero-variance) 3' UTRs before limma testing.", n_const))
+}
+
+if (nrow(apa_dt) == 0) {
+  message("No variable APA events remaining after variance filtering. Writing empty APA tables.")
+  write_empty_apa_outputs()
+  quit(save = "no", status = 0)
+}
+
 pdui_ref_mat  <- as.matrix(apa_dt[, available_ref,  drop = FALSE])
 pdui_test_mat <- as.matrix(apa_dt[, available_test, drop = FALSE])
 pdui_all_mat  <- as.matrix(apa_dt[, available_samples, drop = FALSE])
@@ -153,19 +171,17 @@ apa_dt$Mean_PDUI_G1 <- rowMeans(pdui_ref_mat,  na.rm = TRUE)
 apa_dt$Mean_PDUI_G2 <- rowMeans(pdui_test_mat, na.rm = TRUE)
 apa_dt$Delta_PDUI   <- apa_dt$Mean_PDUI_G2 - apa_dt$Mean_PDUI_G1
 
-# --- limma empirical Bayes on logit2(PDUI) (M-values) ---
+# --- limma empirical Bayes on arcsin-sqrt(PDUI) ---
 if (length(available_samples) < 3 || nrow(apa_dt) < 2) {
   warning("At least 3 total samples across two groups and 2 events are required for limma eBayes. Setting stats to NA.")
-  apa_dt$logFC_M <- NA_real_
-  apa_dt$t_stat  <- NA_real_
-  apa_dt$P_Value <- NA_real_
-  apa_dt$padj    <- NA_real_
+  apa_dt$Effect_Arcsin <- NA_real_
+  apa_dt$t_stat        <- NA_real_
+  apa_dt$P_Value       <- NA_real_
+  apa_dt$padj          <- NA_real_
 } else {
-  # Clamp boundaries to half of DaPars2 0.01 precision before logit transform
-  eps <- 0.005
-  pdui_clamped <- pmin(pmax(pdui_all_mat, eps), 1 - eps)
-  m_mat <- log2(pdui_clamped / (1 - pdui_clamped))
-  rownames(m_mat) <- apa_dt$Event_ID
+  pdui_clamped <- pmin(pmax(pdui_all_mat, 0), 1)
+  tr_mat <- asin(sqrt(pdui_clamped))
+  rownames(tr_mat) <- apa_dt$Event_ID
 
   group_factor <- factor(
     c(rep(ref_group, length(available_ref)), rep(test_group, length(available_test))),
@@ -173,41 +189,38 @@ if (length(available_samples) < 3 || nrow(apa_dt) < 2) {
   )
   design <- model.matrix(~ group_factor)
 
-  fit <- lmFit(m_mat, design)
+  fit <- lmFit(tr_mat, design)
   fit_eb <- tryCatch(
-    eBayes(fit, trend = TRUE, robust = TRUE),
-    error = function(e) tryCatch(
-      eBayes(fit, trend = FALSE, robust = TRUE),
-      error = function(e2) eBayes(fit, trend = FALSE, robust = FALSE)
-    )
+    eBayes(fit, trend = FALSE, robust = TRUE),
+    error = function(e) eBayes(fit, trend = FALSE, robust = FALSE)
   )
 
   res_df <- topTable(fit_eb, coef = 2, number = Inf, adjust.method = "BH", sort.by = "none")
 
-  apa_dt$logFC_M <- res_df[apa_dt$Event_ID, "logFC"]
-  apa_dt$t_stat  <- res_df[apa_dt$Event_ID, "t"]
-  apa_dt$P_Value <- res_df[apa_dt$Event_ID, "P.Value"]
-  apa_dt$padj    <- res_df[apa_dt$Event_ID, "adj.P.Val"]
+  apa_dt$Effect_Arcsin <- res_df[apa_dt$Event_ID, "logFC"]
+  apa_dt$t_stat        <- res_df[apa_dt$Event_ID, "t"]
+  apa_dt$P_Value       <- res_df[apa_dt$Event_ID, "P.Value"]
+  apa_dt$padj          <- res_df[apa_dt$Event_ID, "adj.P.Val"]
 }
 
 apa_dt$APA_Status <- "Not significant"
 apa_dt$APA_Status[
   !is.na(apa_dt$padj) & apa_dt$padj < padj_cutoff &
     !is.na(apa_dt$Delta_PDUI) & apa_dt$Delta_PDUI >= delta_pdui_cutoff &
-    !is.na(apa_dt$logFC_M) & apa_dt$logFC_M > 0
+    !is.na(apa_dt$Effect_Arcsin) & apa_dt$Effect_Arcsin > 0
 ] <- "Lengthening"
 
 apa_dt$APA_Status[
   !is.na(apa_dt$padj) & apa_dt$padj < padj_cutoff &
     !is.na(apa_dt$Delta_PDUI) & apa_dt$Delta_PDUI <= -delta_pdui_cutoff &
-    !is.na(apa_dt$logFC_M) & apa_dt$logFC_M < 0
+    !is.na(apa_dt$Effect_Arcsin) & apa_dt$Effect_Arcsin < 0
 ] <- "Shortening"
 
 ordered_cols <- c(
   "Event_ID", "Transcript_ID", "GeneID", "Chrom", "Strand",
   intersect(c("Loci", "Predicted_Proximal_APA", "fit_value"), colnames(apa_dt)),
   "Mean_PDUI_G1", "Mean_PDUI_G2", "Delta_PDUI",
-  "logFC_M", "t_stat", "P_Value", "padj", "APA_Status",
+  "Effect_Arcsin", "t_stat", "P_Value", "padj", "APA_Status",
   available_samples
 )
 apa_dt <- apa_dt[, ordered_cols, drop = FALSE]
@@ -219,7 +232,7 @@ apa_sig <- apa_dt[apa_dt$APA_Status != "Not significant", , drop = FALSE]
 write.csv2(apa_sig, "APA_significant_results.csv", row.names = FALSE)
 
 cat(sprintf(
-  "Tested %d 3' UTRs with limma (logit-PDUI) | Significant APA: %d (Lengthening: %d, Shortening: %d)\n",
+  "Tested %d 3' UTRs with limma (arcsin-sqrt PDUI) | Significant APA: %d (Lengthening: %d, Shortening: %d)\n",
   nrow(apa_dt),
   nrow(apa_sig),
   sum(apa_sig$APA_Status == "Lengthening"),
