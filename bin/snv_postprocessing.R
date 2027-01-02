@@ -2,7 +2,7 @@
 
 args <- commandArgs(trailingOnly = TRUE)
 if (length(args) < 2) {
-  stop("Usage: Rscript snv_postprocessing.R <variants_matrix.tsv> <samples_table.csv> [merged.gtf] [min_dp] [max_rpbz] [splice_flank_bp]")
+  stop("Usage: Rscript snv_postprocessing.R <variants_matrix.tsv> <samples_table.csv> [merged.gtf] [min_dp] [max_rpbz] [splice_flank_bp] [min_pooled_maf]")
 }
 
 matrix_file     <- args[1]
@@ -11,10 +11,12 @@ gtf_file        <- if (length(args) >= 3 && nzchar(args[3])) args[3] else NA_cha
 min_dp          <- if (length(args) >= 4) as.numeric(args[4]) else 10
 max_abs_rpbz    <- if (length(args) >= 5) as.numeric(args[5]) else 3.0
 splice_flank_bp <- if (length(args) >= 6) as.integer(args[6]) else 6L
+min_pooled_maf  <- if (length(args) >= 7) as.numeric(args[7]) else 0.05
 
 suppressPackageStartupMessages({
   library(data.table)
   library(rtracklayer)
+  library(limma)
   library(ggplot2)
   library(dplyr)
   library(ggrepel)
@@ -30,8 +32,8 @@ options(ggrepel.max.overlaps = Inf)
 
 cat("--- STARTING SNV POSTPROCESSING ---\n")
 message(sprintf(
-  "QC parameters: min_dp=%d | max_|RPBZ|=%.1f | splice_flank=%d bp",
-  as.integer(min_dp), max_abs_rpbz, as.integer(splice_flank_bp)
+  "QC parameters: min_dp=%d | max_|RPBZ|=%.1f | splice_flank=%d bp | min_pooled_maf=%.2f",
+  as.integer(min_dp), max_abs_rpbz, as.integer(splice_flank_bp), min_pooled_maf
 ))
 
 samples_info <- fread(samples_file)
@@ -312,14 +314,53 @@ if (nrow(dt_model_prep) == 0) {
   quit(save = "no", status = 0)
 }
 
-variant_list <- split(dt_model_prep, by = id_cols)
-message(sprintf("Number of variants qualified for quasi-binomial GLM testing: %d", length(variant_list)))
+# --- Filter 4: Group-blind independent filtering by pooled minor allele frequency ---
+# Removes fixed homozygous differences against reference (AF ~ 1 across all samples)
+# without inspecting group labels, preserving FDR calibration.
+if (min_pooled_maf > 0) {
+  pooled_stats <- dt_model_prep[, .(
+    tot_ao = sum(AO, na.rm = TRUE),
+    tot_ro = sum(RO, na.rm = TRUE)
+  ), by = id_cols]
+  pooled_stats[, pooled_af  := ifelse((tot_ao + tot_ro) > 0, tot_ao / (tot_ao + tot_ro), NA_real_)]
+  pooled_stats[, pooled_maf := pmin(pooled_af, 1 - pooled_af)]
 
-# --- Quasi-binomial GLM (deviance F-test with dispersion floor >= 1) ---
-test_variant_quasibinom <- function(sub_df, g1, g2) {
+  n_before_maf  <- nrow(pooled_stats)
+  qualified_ids <- pooled_stats[!is.na(pooled_maf) & pooled_maf >= min_pooled_maf, ..id_cols]
+  dt_model_prep <- dt_model_prep[qualified_ids, on = id_cols, nomatch = NULL]
+
+  message(sprintf(
+    "Independent filtering (pooled MAF >= %.2f): removed %d nearly invariant sites (%d remaining).",
+    min_pooled_maf, n_before_maf - nrow(qualified_ids), nrow(qualified_ids)
+  ))
+
+  if (nrow(dt_model_prep) == 0) {
+    message("No polymorphic variants remaining after pooled MAF filter. Writing empty CSV outputs.")
+    write_empty_snv_outputs()
+    quit(save = "no", status = 0)
+  }
+}
+
+variant_list <- split(dt_model_prep, by = id_cols)
+message(sprintf("Number of variants qualified for moderated quasi-binomial GLM testing: %d", length(variant_list)))
+
+# --- Quasi-binomial GLM (empirical Bayes moderated deviance F-test) ---
+fit_variant_quasibinom <- function(sub_df, g1, g2) {
+  base_row <- data.table(
+    CHROM      = sub_df$CHROM[1],
+    POS        = as.integer(sub_df$POS[1]),
+    REF        = sub_df$REF[1],
+    ALT        = sub_df$ALT[1],
+    dev_diff   = 0.0,
+    phi_dev    = NA_real_,
+    df_resid   = NA_real_,
+    fallback_p = 1.0,
+    is_ql      = FALSE
+  )
+
   tot_s <- sum(sub_df$Successes, na.rm = TRUE)
   tot_f <- sum(sub_df$Failures,  na.rm = TRUE)
-  if (tot_s == 0 || tot_f == 0) return(1.0)
+  if (tot_s == 0 || tot_f == 0) return(base_row)
 
   model_df <- data.frame(
     Successes = sub_df$Successes,
@@ -328,56 +369,89 @@ test_variant_quasibinom <- function(sub_df, g1, g2) {
   )
 
   # Fallback to Fisher's exact test only when there is no replication (df_resid == 0)
-  if (nrow(model_df) <= 2) {
+  if (nrow(model_df) <= 2L) {
     agg <- sub_df[, .(Successes = sum(Successes), Failures = sum(Failures)), by = Group]
-    if (nrow(agg) < 2) return(1.0)
+    if (nrow(agg) < 2L) return(base_row)
     mat <- matrix(
       c(agg[Group == g1, Successes], agg[Group == g1, Failures],
         agg[Group == g2, Successes], agg[Group == g2, Failures]),
       nrow = 2, byrow = TRUE
     )
-    if (any(rowSums(mat) == 0) || any(colSums(mat) == 0)) return(1.0)
-    return(tryCatch(fisher.test(mat)$p.value, error = function(e) 1.0))
+    if (any(rowSums(mat) == 0) || any(colSums(mat) == 0)) return(base_row)
+    base_row[, fallback_p := tryCatch(fisher.test(mat)$p.value, error = function(e) 1.0)]
+    return(base_row)
   }
 
   tryCatch({
     fit <- suppressWarnings(
       glm(cbind(Successes, Failures) ~ Group, family = quasibinomial(), data = model_df)
     )
-    df_resid <- fit$df.residual
-    if (is.na(df_resid) || df_resid <= 0) return(1.0)
+    df_r <- fit$df.residual
+    if (is.na(df_r) || df_r <= 0) return(base_row)
 
-    dev_diff <- max(0, fit$null.deviance - fit$deviance)
-    phi <- suppressWarnings(summary(fit)$dispersion)
-    if (is.null(phi) || is.na(phi) || !is.finite(phi)) phi <- 1.0
-    phi <- max(1.0, phi)
+    d_diff <- max(0, fit$null.deviance - fit$deviance)
+    p_dev  <- fit$deviance / df_r
+    if (is.na(p_dev) || !is.finite(p_dev) || p_dev < 0) return(base_row)
 
-    f_stat <- dev_diff / phi
-    pval   <- pf(f_stat, df1 = 1, df2 = df_resid, lower.tail = FALSE)
-    if (is.na(pval) || !is.finite(pval)) 1.0 else pval
-  }, error = function(e) 1.0)
+    base_row[, `:=`(
+      dev_diff = d_diff,
+      phi_dev  = p_dev,
+      df_resid = as.numeric(df_r),
+      is_ql    = TRUE
+    )]
+    base_row
+  }, error = function(e) base_row)
 }
 
-p_values <- vapply(
+stats_dt <- rbindlist(lapply(
   variant_list,
-  test_variant_quasibinom,
-  numeric(1),
+  fit_variant_quasibinom,
   g1 = group_name_1,
   g2 = group_name_2
+))
+
+stats_dt[, p_value := fallback_p]
+ql_idx <- which(
+  stats_dt$is_ql &
+    is.finite(stats_dt$phi_dev) & stats_dt$phi_dev >= 0 &
+    is.finite(stats_dt$df_resid) & stats_dt$df_resid > 0
 )
 
-test_results_list <- lapply(names(p_values), function(variant_key) {
-  sub_df <- variant_list[[variant_key]]
-  data.table(
-    CHROM   = sub_df$CHROM[1],
-    POS     = as.integer(sub_df$POS[1]),
-    REF     = sub_df$REF[1],
-    ALT     = sub_df$ALT[1],
-    p_value = p_values[[variant_key]]
+if (length(ql_idx) >= 3L) {
+  sv <- tryCatch(
+    squeezeVar(stats_dt$phi_dev[ql_idx], df = stats_dt$df_resid[ql_idx], robust = TRUE),
+    error = function(e) tryCatch(
+      squeezeVar(stats_dt$phi_dev[ql_idx], df = stats_dt$df_resid[ql_idx], robust = FALSE),
+      error = function(e2) NULL
+    )
   )
-})
 
-results_stats <- rbindlist(test_results_list)
+  if (!is.null(sv)) {
+    # Apply binomial dispersion floor (>= 1) AFTER empirical Bayes moderation
+    phi_post <- pmax(1.0, sv$var.post)
+    df_tot   <- sv$df.prior + stats_dt$df_resid[ql_idx]
+    p_ql     <- pf(stats_dt$dev_diff[ql_idx] / phi_post, df1 = 1, df2 = df_tot, lower.tail = FALSE)
+    p_ql[is.na(p_ql) | !is.finite(p_ql)] <- 1.0
+    stats_dt[ql_idx, p_value := p_ql]
+
+    message(sprintf(
+      "Empirical Bayes dispersion moderation (squeezeVar): prior_df=%.2f | prior_phi=%.2f",
+      median(sv$df.prior, na.rm = TRUE), median(sv$var.prior, na.rm = TRUE)
+    ))
+  } else {
+    phi_post <- pmax(1.0, stats_dt$phi_dev[ql_idx])
+    p_ql     <- pf(stats_dt$dev_diff[ql_idx] / phi_post, df1 = 1, df2 = stats_dt$df_resid[ql_idx], lower.tail = FALSE)
+    p_ql[is.na(p_ql) | !is.finite(p_ql)] <- 1.0
+    stats_dt[ql_idx, p_value := p_ql]
+  }
+} else if (length(ql_idx) > 0L) {
+  phi_post <- pmax(1.0, stats_dt$phi_dev[ql_idx])
+  p_ql     <- pf(stats_dt$dev_diff[ql_idx] / phi_post, df1 = 1, df2 = stats_dt$df_resid[ql_idx], lower.tail = FALSE)
+  p_ql[is.na(p_ql) | !is.finite(p_ql)] <- 1.0
+  stats_dt[ql_idx, p_value := p_ql]
+}
+
+results_stats <- stats_dt[, .(CHROM, POS, REF, ALT, p_value)]
 results_stats[, p_adj := p.adjust(p_value, method = "BH")]
 
 # Compute delta_AF and delta_RF on the exact same covered samples used in the GLM
@@ -536,6 +610,7 @@ snv_sig <- final_output[!is.na(p_adj) & p_adj < 0.05 & !is.na(delta_AF) & abs(de
 output_filename <- "SNV_significant_results.csv"
 write.csv2(snv_sig, output_filename, row.names = FALSE)
 
+message(sprintf("Significant SNVs (padj < 0.05 & |delta_AF| > 0.1): %d", nrow(snv_sig)))
 message("Starting Circos plot generation...")
 
 samples_g1 <- names(group_map)[group_map == group_name_1]
